@@ -22,9 +22,9 @@ const (
 	scimRuleResourceType = "USER"
 )
 
-// idmsLocks serializes Create per provisioning config (IDMS id) within this provider
-// process. Terraform runs independent resources in parallel, and Create is a
-// list, check, insert, read-back sequence over one shared rule list: without this, two
+// idmsLocks serializes Create and Update per provisioning config (IDMS id) within this
+// provider process. Terraform runs independent resources in parallel, and each is a
+// list, check, write, read-back sequence over one shared rule list: without this, two
 // mappings for the same destination could both pass the duplicate check, or each could
 // mistake the other's new rule for its own. It cannot serialize separate Terraform runs.
 var idmsLocks sync.Map // idms id -> *sync.Mutex
@@ -130,9 +130,10 @@ func resourceScimAttributeMapping() *schema.Resource {
 				},
 			},
 			"rule_id": {
-				Description: "The rule's own id, as used in the delete call.",
-				Type:        schema.TypeString,
-				Computed:    true,
+				Description: "The rule's own id, as used in the delete call. It changes when " +
+					"the mapping is edited, because JumpCloud gives the replacement rule a new id.",
+				Type:     schema.TypeString,
+				Computed: true,
 			},
 		},
 	}
