@@ -261,23 +261,81 @@ func TestScimAttributeMappingRuleDeletedOnJumpCloudSideLeavesState(t *testing.T)
 	assert.Empty(t, d.Id(), "a rule that is gone must leave state")
 }
 
-// The update call carries the destination, so an edit of a rule whose destination was changed
-// outside Terraform would move it. Refuse, and write nothing.
-func TestScimAttributeMappingUpdateRefusesWhenDestinationChangedOutsideTerraform(t *testing.T) {
+// The configuration is the source of truth. The update call carries the destination, so when the
+// rule's destination was changed outside Terraform and the state is stale (applied without a
+// refresh, or changed since), the edit sends the configured destination and moves the rule back.
+func TestScimAttributeMappingUpdateMovesBackADestinationChangedOutsideTerraform(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+	state := createdMapping(t, config, mappingConfig(testGroupAttrSrc))
+	ruleId := state.Attributes["rule_id"]
+	findScimRuleById(fake.rules, ruleId)["destination"] = "somewhere.else"
+	writes := len(fake.posts)
+
+	cfg2 := mappingConfig("jcGroups.attributes.other")
+	state2, err := scimApply(t, state, cfg2, config)
+	require.NoError(t, err)
+
+	require.Len(t, fake.posts, writes+1, "one in-place edit")
+	entry := fake.posts[writes]["updateTranslationRule"].([]interface{})[0].(map[string]interface{})
+	assert.Equal(t, ruleId, entry["id"])
+	assert.Equal(t, testDefaultRole, entry["translationRule"].(map[string]interface{})["destination"], "the configured destination is sent")
+	assert.Equal(t, testDefaultRole, findScimRuleById(fake.rules, ruleId)["destination"], "reality matches the configuration again")
+	assert.Equal(t, state.ID, state2.ID)
+	assert.Equal(t, "jcGroups.attributes.other", state2.Attributes["source"])
+	assert.True(t, planIsClean(scimPlan(t, state2, cfg2, config)))
+}
+
+// Moving the rule back must not give a destination two rules; that, and only that, is refused.
+func TestScimAttributeMappingUpdateRefusesToMoveBackOntoADestinationAnotherRuleHolds(t *testing.T) {
 	fake := newFakeIdms(t)
 	config, closeServer := fake.start()
 	defer closeServer()
 	state := createdMapping(t, config, mappingConfig(testGroupAttrSrc))
 	findScimRuleById(fake.rules, state.Attributes["rule_id"])["destination"] = "somewhere.else"
+	fake.rules = append(fake.rules, map[string]interface{}{
+		"id": "x9", "source": "email", "destination": testDefaultRole, "sourceType": "PATH",
+		"default": false, "direction": "EXPORT", "appliedOn": []interface{}{"CREATE", "UPDATE"},
+	})
 	writes := len(fake.posts)
 
 	after, err := scimApply(t, state, mappingConfig("jcGroups.attributes.other"), config)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "changed outside Terraform")
+	assert.Contains(t, err.Error(), "two rules")
 	assert.Len(t, fake.posts, writes, "no write should be sent")
 	assert.Equal(t, state.ID, after.ID)
 	assert.Equal(t, testGroupAttrSrc, after.Attributes["source"])
+}
+
+// The usual case: a refresh sees the changed destination, and since destination forces a new
+// resource the plan replaces it. The rule at the other destination is deleted and a rule is
+// created at the configured one, so reality matches the configuration.
+func TestScimAttributeMappingRefreshedOutOfBandDestinationChangeIsReplaced(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+	cfg := mappingConfig(testGroupAttrSrc)
+	state := createdMapping(t, config, cfg)
+	oldRuleId := state.Attributes["rule_id"]
+	findScimRuleById(fake.rules, oldRuleId)["destination"] = "somewhere.else"
+
+	d := resourceScimAttributeMapping().Data(state)
+	require.NoError(t, resourceScimAttributeMappingRead(d, config))
+	refreshed := d.State()
+	require.Equal(t, "somewhere.else", refreshed.Attributes["destination"], "the refresh sees the change")
+
+	diff := scimPlan(t, refreshed, cfg, config)
+	require.NotNil(t, diff)
+	assert.True(t, diff.RequiresNew(), "a changed destination is a replace")
+
+	state2, err := resourceScimAttributeMapping().Apply(refreshed, diff, config)
+	require.NoError(t, err)
+	assert.Nil(t, findScimRuleById(fake.rules, oldRuleId), "the rule at the other destination is gone")
+	assert.Equal(t, testDefaultRole, state2.Attributes["destination"])
+	assert.Equal(t, []string{state2.Attributes["rule_id"]}, nonDefaultRuleIds(fake))
+	assert.True(t, planIsClean(scimPlan(t, state2, cfg, config)))
 }
 
 // If the rule already has the wanted values (changed to match in the console), nothing is sent.
