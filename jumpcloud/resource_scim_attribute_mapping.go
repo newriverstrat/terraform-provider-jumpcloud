@@ -50,21 +50,24 @@ func lockIdms(idmsId string) (unlock func()) {
 // POST that deletes the old rule id and inserts the replacement, with
 // "updateTranslationRule" left empty, and the replacement gets a new id. Update does
 // the same, so a change to source, source_type or applied_on is one request and the
-// rule id changes; only idms_id and destination force a new resource. A rule's id is
-// not in any captured write response, so Create and Update re-list the rules and pick
-// out the new one.
+// rule id changes; only idms_id and destination force a new resource. A default rule is
+// edited the same way, so Create over a destination that has a connector default, and
+// Update of an imported default, replace it. A rule's id is not in any captured write
+// response, so Create and Update re-list the rules and pick out the new one.
 func resourceScimAttributeMapping() *schema.Resource {
 	return &schema.Resource{
 		Description: "Manages one attribute mapping on the Provisioning (SCIM) tab of a " +
 			"JumpCloud application, e.g. mapping a group's custom attribute to a " +
 			"downstream user attribute. Built from captured browser requests against " +
 			"the console's IDMS API -- not documented anywhere else.\n\n" +
-			"Only the `USER` resource type is supported. Rules the connector ships " +
-			"with (`default: true` in the API) can't be managed here. Changing " +
-			"`source`, `source_type` or `applied_on` deletes the rule and inserts its " +
-			"replacement in one request, exactly as the console's edit does, so the " +
-			"rule's id changes; changing `idms_id` or `destination` replaces the " +
-			"resource. " +
+			"Only the `USER` resource type is supported. A destination that has one of " +
+			"the connector's own default mappings (`default: true` in the API) can be " +
+			"taken over: creating a mapping for it replaces the default, as does " +
+			"changing an imported default, because that is how the console edits one " +
+			"too. Changing `source`, `source_type` or `applied_on` deletes the rule " +
+			"and inserts its replacement in one request, as the console's edit does, " +
+			"so the rule's id changes; changing `idms_id` or `destination` replaces " +
+			"the resource. " +
 			"Mapping changes may need a resync from the console before they reach " +
 			"the downstream application; the console's resync endpoint is " +
 			"rate-limited and is not called by this resource.",
@@ -216,43 +219,73 @@ func findScimRuleById(rules []map[string]interface{}, ruleId string) map[string]
 	return nil
 }
 
-func resourceScimAttributeMappingCreate(d *schema.ResourceData, meta interface{}) error {
-	config := meta.(*jcapiv2.Configuration)
+// scimRulesToReplace returns the rule ids a write for destination must delete: the rule
+// being edited (oldRuleId, empty for a create) and, when it has no such rule, the one
+// connector default for the destination that the new mapping takes over. The console
+// edits a default the same way, by deleting it and inserting the replacement in one
+// request, so taking one over is a replace, not something to refuse. Anything else that
+// already maps the destination is refused: what the API does with two rules for one
+// destination hasn't been observed.
+func scimRulesToReplace(idmsId, destination, oldRuleId string, before []map[string]interface{}) ([]string, error) {
+	var deletes []string
+	var defaults []string
+	oldFound := false
+	for _, rule := range before {
+		id := scimRuleString(rule, "id")
+		switch {
+		case oldRuleId != "" && id == oldRuleId:
+			deletes = append(deletes, id)
+			oldFound = true
+		case scimRuleString(rule, "destination") != destination:
+		case boolOr(rule["default"], false):
+			defaults = append(defaults, id)
+		case oldRuleId == "":
+			return nil, fmt.Errorf("%s already has a mapping for %q (rule %s, source %q); remove it first, or import it with `terraform import <address> %s/%s`",
+				idmsId, destination, id, scimRuleString(rule, "source"), idmsId, id)
+		default:
+			return nil, fmt.Errorf("%s has another mapping for %q (rule %s, source %q) besides this one; check the Provisioning tab and remove or import it first",
+				idmsId, destination, id, scimRuleString(rule, "source"))
+		}
+	}
+	if len(defaults) > 1 || (oldFound && len(defaults) > 0) {
+		return nil, fmt.Errorf("%s has %d other connector default mappings for %q; this resource won't guess which to replace. Check the Provisioning tab", idmsId, len(defaults), destination)
+	}
+	return append(deletes, defaults...), nil
+}
+
+// scimWriteMapping writes one mapping as a single bulk request, deleting what it replaces,
+// and returns the new rule's id. oldRuleId is the rule being edited, or empty to create.
+// An edited rule that has since disappeared is simply created again.
+//
+// Nothing is trusted until a re-list confirms it: every deleted rule must be gone and
+// exactly one new rule must match every field sent. The new rule is found by its id not
+// having been in the first list, not by its default flag: whether the console marks a
+// replacement for a default destination as default hasn't been observed.
+//
+// The whole list, check, write, read-back sequence holds the per-IDMS lock.
+func scimWriteMapping(config *jcapiv2.Configuration, idmsId, oldRuleId, destination, source, sourceType string, appliedOn []string) (string, error) {
 	headers := config.DefaultHeader
-
-	idmsId := d.Get("idms_id").(string)
-	destination := d.Get("destination").(string)
-	source := d.Get("source").(string)
-	sourceType := d.Get("source_type").(string)
-
-	appliedOn := []string{"CREATE", "UPDATE"}
-	if v, ok := d.GetOk("applied_on"); ok {
-		appliedOn = setToStrings(v.(*schema.Set))
+	editing := oldRuleId != ""
+	// After a failed edit Terraform state keeps the old rule, so say so.
+	stateNote := ""
+	if editing {
+		stateNote = fmt.Sprintf(" Terraform state still has rule %s.", oldRuleId)
 	}
 
-	// Hold the lock across the whole list, check, insert and read-back sequence.
 	unlock := lockIdms(idmsId)
 	defer unlock()
 
 	before, err := idmsListTranslationRules(config.BasePath, headers, idmsId)
 	if err != nil {
-		return err
+		return "", err
 	}
-	// What happens with two rules for one destination hasn't been observed, so
-	// refuse to create one rather than guess which would win.
+	deletes, err := scimRulesToReplace(idmsId, destination, oldRuleId, before)
+	if err != nil {
+		return "", err
+	}
 	existing := map[string]bool{}
 	for _, rule := range before {
 		existing[scimRuleString(rule, "id")] = true
-		if scimRuleString(rule, "destination") == destination {
-			// A connector default can't be imported or deleted by this resource, so the
-			// import-or-remove advice only fits a rule that was added by hand.
-			if boolOr(rule["default"], false) {
-				return fmt.Errorf("%s already has a mapping for %q (rule %s, source %q), which is one of the connector's own default mappings; this resource can neither import nor remove it. Change or remove it on the application's Provisioning tab instead",
-					idmsId, destination, scimRuleString(rule, "id"), scimRuleString(rule, "source"))
-			}
-			return fmt.Errorf("%s already has a mapping for %q (rule %s, source %q); remove it first, or import it with `terraform import <address> %s/%s`",
-				idmsId, destination, scimRuleString(rule, "id"), scimRuleString(rule, "source"), idmsId, scimRuleString(rule, "id"))
-		}
 	}
 
 	insert := []interface{}{map[string]interface{}{
@@ -263,34 +296,55 @@ func resourceScimAttributeMappingCreate(d *schema.ResourceData, meta interface{}
 		"sourceType":   sourceType,
 		"resourceType": scimRuleResourceType,
 	}}
-	if err := idmsWriteTranslationRules(config.BasePath, headers, idmsId, insert, nil); err != nil {
-		return err
+	if err := idmsWriteTranslationRules(config.BasePath, headers, idmsId, insert, deletes); err != nil {
+		return "", err
 	}
 
-	// No captured write response carries the new rule's id, so find it as the
-	// one new, non-default rule that matches what was just sent.
+	// No captured write response carries the new rule's id, so find it in the list.
 	after, err := idmsListTranslationRules(config.BasePath, headers, idmsId)
 	if err != nil {
-		return fmt.Errorf("the mapping was created but its id couldn't be read back: %w", err)
+		return "", fmt.Errorf("the mapping was sent but couldn't be checked: %w.%s", err, stateNote)
+	}
+	for _, id := range deletes {
+		if findScimRuleById(after, id) != nil {
+			return "", fmt.Errorf("the mapping was sent but rule %s is still in %s.%s Check the Provisioning tab", id, idmsId, stateNote)
+		}
 	}
 	var created []string
 	for _, rule := range after {
 		id := scimRuleString(rule, "id")
-		if existing[id] || boolOr(rule["default"], false) {
+		if existing[id] {
 			continue
 		}
 		if scimRuleString(rule, "destination") == destination &&
 			scimRuleString(rule, "source") == source &&
 			scimRuleString(rule, "sourceType") == sourceType &&
-			scimRuleString(rule, "direction") == scimRuleDirection {
+			scimRuleString(rule, "direction") == scimRuleDirection &&
+			sameStrings(stringSliceFromAny(rule["appliedOn"]), appliedOn) {
 			created = append(created, id)
 		}
 	}
 	if len(created) != 1 {
-		return fmt.Errorf("the mapping was sent, but %d new matching rules were found in %s instead of one; check the Provisioning tab and import or remove the result", len(created), idmsId)
+		return "", fmt.Errorf("the mapping was sent, but %d new matching rules were found in %s instead of one.%s Check the Provisioning tab and import or remove the result", len(created), idmsId, stateNote)
+	}
+	return created[0], nil
+}
+
+func resourceScimAttributeMappingCreate(d *schema.ResourceData, meta interface{}) error {
+	config := meta.(*jcapiv2.Configuration)
+
+	idmsId := d.Get("idms_id").(string)
+	appliedOn := []string{"CREATE", "UPDATE"}
+	if v, ok := d.GetOk("applied_on"); ok {
+		appliedOn = setToStrings(v.(*schema.Set))
 	}
 
-	d.SetId(idmsId + "/" + created[0])
+	ruleId, err := scimWriteMapping(config, idmsId, "", d.Get("destination").(string),
+		d.Get("source").(string), d.Get("source_type").(string), appliedOn)
+	if err != nil {
+		return err
+	}
+	d.SetId(idmsId + "/" + ruleId)
 	return resourceScimAttributeMappingRead(d, meta)
 }
 
@@ -316,10 +370,6 @@ func resourceScimAttributeMappingRead(d *schema.ResourceData, meta interface{}) 
 		d.SetId("")
 		return nil
 	}
-	if boolOr(rule["default"], false) {
-		return fmt.Errorf("rule %s is one of the connector's own default mappings; those can't be managed with this resource", ruleId)
-	}
-
 	for k, v := range map[string]interface{}{
 		"idms_id":     idmsId,
 		"rule_id":     ruleId,
@@ -337,17 +387,14 @@ func resourceScimAttributeMappingRead(d *schema.ResourceData, meta interface{}) 
 
 // resourceScimAttributeMappingUpdate edits a mapping the way the console does: one bulk
 // request that deletes the old rule and inserts its replacement. The replacement has a
-// new id, which is read back from the list, so the resource id changes.
+// new id, so the resource id changes.
 //
-// Nothing here is trusted until the list confirms it. In partial mode a failed Update
-// leaves the old state in place; without it the SDK would save the planned values, and
-// the next plan would come back clean over a rule JumpCloud never changed. So the state
-// moves to the new id only once the old rule is gone and exactly one new rule matches
-// every field that was sent. Every error before that keeps the old id and values, so
-// the change shows up in the next plan again.
+// It runs in partial mode: a failed Update otherwise saves the planned values, and the
+// next plan would come back clean over a rule JumpCloud never changed. The state moves to
+// the new id only once scimWriteMapping has confirmed the result; every earlier error
+// keeps the old id and values, so the change shows up in the next plan again.
 func resourceScimAttributeMappingUpdate(d *schema.ResourceData, meta interface{}) error {
 	config := meta.(*jcapiv2.Configuration)
-	headers := config.DefaultHeader
 
 	d.Partial(true)
 
@@ -355,77 +402,17 @@ func resourceScimAttributeMappingUpdate(d *schema.ResourceData, meta interface{}
 	if err != nil {
 		return err
 	}
-	destination := d.Get("destination").(string)
-	source := d.Get("source").(string)
-	sourceType := d.Get("source_type").(string)
 	appliedOn := []string{"CREATE", "UPDATE"}
 	if v, ok := d.GetOk("applied_on"); ok {
 		appliedOn = setToStrings(v.(*schema.Set))
 	}
 
-	unlock := lockIdms(idmsId)
-	defer unlock()
-
-	before, err := idmsListTranslationRules(config.BasePath, headers, idmsId)
+	ruleId, err := scimWriteMapping(config, idmsId, oldRuleId, d.Get("destination").(string),
+		d.Get("source").(string), d.Get("source_type").(string), appliedOn)
 	if err != nil {
 		return err
 	}
-	old := findScimRuleById(before, oldRuleId)
-	if old == nil {
-		return fmt.Errorf("rule %s is no longer in %s, so it can't be edited; refresh and apply again to recreate it", oldRuleId, idmsId)
-	}
-	if boolOr(old["default"], false) {
-		return fmt.Errorf("rule %s is one of the connector's own default mappings; those can't be managed with this resource", oldRuleId)
-	}
-	// Another rule for this destination (a leftover from an earlier failed edit, or one
-	// added by hand) would make two for one destination, which hasn't been observed.
-	existing := map[string]bool{}
-	for _, rule := range before {
-		id := scimRuleString(rule, "id")
-		existing[id] = true
-		if id != oldRuleId && scimRuleString(rule, "destination") == destination {
-			return fmt.Errorf("%s has another mapping for %q (rule %s, source %q) besides this one; check the Provisioning tab and remove or import it first", idmsId, destination, id, scimRuleString(rule, "source"))
-		}
-	}
-
-	insert := []interface{}{map[string]interface{}{
-		"appliedOn":    appliedOn,
-		"destination":  destination,
-		"direction":    scimRuleDirection,
-		"source":       source,
-		"sourceType":   sourceType,
-		"resourceType": scimRuleResourceType,
-	}}
-	if err := idmsWriteTranslationRules(config.BasePath, headers, idmsId, insert, []string{oldRuleId}); err != nil {
-		return fmt.Errorf("the mapping was not changed in Terraform state: %w", err)
-	}
-
-	after, err := idmsListTranslationRules(config.BasePath, headers, idmsId)
-	if err != nil {
-		return fmt.Errorf("the edit was sent but couldn't be checked, so Terraform state still has rule %s: %w", oldRuleId, err)
-	}
-	if findScimRuleById(after, oldRuleId) != nil {
-		return fmt.Errorf("the edit was sent but rule %s is still in %s; Terraform state still has it. Check the Provisioning tab", oldRuleId, idmsId)
-	}
-	var created []string
-	for _, rule := range after {
-		id := scimRuleString(rule, "id")
-		if existing[id] || boolOr(rule["default"], false) {
-			continue
-		}
-		if scimRuleString(rule, "destination") == destination &&
-			scimRuleString(rule, "source") == source &&
-			scimRuleString(rule, "sourceType") == sourceType &&
-			scimRuleString(rule, "direction") == scimRuleDirection &&
-			sameStrings(stringSliceFromAny(rule["appliedOn"]), appliedOn) {
-			created = append(created, id)
-		}
-	}
-	if len(created) != 1 {
-		return fmt.Errorf("rule %s was deleted, but %d new matching rules were found in %s instead of one; Terraform state still has the old rule. Check the Provisioning tab", oldRuleId, len(created), idmsId)
-	}
-
-	d.SetId(idmsId + "/" + created[0])
+	d.SetId(idmsId + "/" + ruleId)
 	d.Partial(false)
 	return resourceScimAttributeMappingRead(d, meta)
 }
