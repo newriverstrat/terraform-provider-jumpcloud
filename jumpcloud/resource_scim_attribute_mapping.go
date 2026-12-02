@@ -3,6 +3,7 @@ package jumpcloud
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"sort"
@@ -244,6 +245,16 @@ func findScimRuleById(rules []map[string]interface{}, ruleId string) map[string]
 	return nil
 }
 
+// scimOtherRuleFor returns a rule other than exceptId that maps destination, or nil.
+func scimOtherRuleFor(rules []map[string]interface{}, destination, exceptId string) map[string]interface{} {
+	for _, rule := range rules {
+		if scimRuleString(rule, "id") != exceptId && scimRuleString(rule, "destination") == destination {
+			return rule
+		}
+	}
+	return nil
+}
+
 // scimUpdateEntry is one updateTranslationRule item as the console sends it when a mapping's
 // source is edited: the rule id and the four editable fields, nothing else.
 func scimUpdateEntry(ruleId, destination, source, sourceType string, appliedOn []string) map[string]interface{} {
@@ -446,7 +457,9 @@ func resourceScimAttributeMappingRead(d *schema.ResourceData, meta interface{}) 
 
 // resourceScimAttributeMappingUpdate edits a mapping in place, as the console edits a source:
 // one updateTranslationRule write, and the rule keeps its id. destination and idms_id force
-// a new resource, so only source, source_type and applied_on get here.
+// a new resource, so after a refresh only source, source_type and applied_on get here. With
+// stale state a changed destination can get here too, and the edit moves the rule back to the
+// configured one.
 //
 // It runs in partial mode: a failed Update otherwise saves the planned values, and the next
 // plan would come back clean over a rule JumpCloud never changed. The state takes the new
@@ -484,11 +497,19 @@ func resourceScimAttributeMappingUpdate(d *schema.ResourceData, meta interface{}
 	switch {
 	case rule == nil:
 		ruleId, err = scimCreateRule(config, idmsId, before, destination, source, sourceType, appliedOn)
-	case scimRuleString(rule, "destination") != destination:
-		// The update call carries the destination, so sending it would move the rule.
-		err = fmt.Errorf("rule %s now maps %q, not %q: it was changed outside Terraform; refresh and apply again",
-			oldRuleId, scimRuleString(rule, "destination"), destination)
 	default:
+		// The update call carries the destination, so if the rule's destination was changed
+		// outside Terraform (state wasn't refreshed, or it changed since), the edit sends the
+		// configured one and moves the rule back: the configuration is the source of truth.
+		// The one thing it won't do is move it onto a destination another rule already maps.
+		if got := scimRuleString(rule, "destination"); got != destination {
+			if holder := scimOtherRuleFor(before, destination, oldRuleId); holder != nil {
+				err = fmt.Errorf("rule %s was moved to %q outside Terraform, and rule %s now maps %q, so moving it back would give %q two rules; check the Provisioning tab",
+					oldRuleId, got, scimRuleString(holder, "id"), destination, destination)
+				break
+			}
+			log.Printf("[WARN] scim mapping %s: rule %s maps %q, not the configured %q (changed outside Terraform); moving it back", d.Id(), oldRuleId, got, destination)
+		}
 		err = scimEditRuleInPlace(config, idmsId, rule, destination, source, sourceType, appliedOn)
 	}
 	if err != nil {
