@@ -213,28 +213,14 @@ func TestScimAttributeMappingUpdateRefusesWithoutWriting(t *testing.T) {
 			wantErr: "has another mapping",
 		},
 		{
-			name: "the rule is gone",
-			prepare: func(f *fakeIdms, ruleId string) {
-				kept := f.rules[:0:0]
-				for _, rule := range f.rules {
-					if rule["id"] != ruleId {
-						kept = append(kept, rule)
-					}
-				}
-				f.rules = kept
+			name: "a connector default also has the destination",
+			prepare: func(f *fakeIdms, _ string) {
+				f.rules = append(f.rules, map[string]interface{}{
+					"id": "x9", "source": "email", "destination": testDefaultRole, "sourceType": "PATH",
+					"default": true, "direction": "EXPORT", "appliedOn": []interface{}{"CREATE", "UPDATE"},
+				})
 			},
-			wantErr: "no longer in",
-		},
-		{
-			name: "the rule is a connector default",
-			prepare: func(f *fakeIdms, ruleId string) {
-				for _, rule := range f.rules {
-					if rule["id"] == ruleId {
-						rule["default"] = true
-					}
-				}
-			},
-			wantErr: "connector's own default mappings",
+			wantErr: "won't guess which to replace",
 		},
 	}
 	for _, tc := range cases {
@@ -255,4 +241,84 @@ func TestScimAttributeMappingUpdateRefusesWithoutWriting(t *testing.T) {
 			assert.Equal(t, testGroupAttrSrc, after.Attributes["source"])
 		})
 	}
+}
+
+// A rule deleted on the JumpCloud side between refresh and apply is just a new rule: one
+// insert, nothing to delete.
+func TestScimAttributeMappingUpdateOfDeletedRuleCreatesNewOne(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+	state := createdMapping(t, config, mappingConfig(testGroupAttrSrc))
+	fake.rules = fake.rules[:2] // only the two connector defaults are left
+	writes := len(fake.posts)
+
+	cfg2 := mappingConfig("jcGroups.attributes.other")
+	state2, err := scimApply(t, state, cfg2, config)
+	require.NoError(t, err)
+
+	require.Len(t, fake.posts, writes+1)
+	assert.Equal(t, []interface{}{}, fake.posts[writes]["deleteTranslationRuleObjectIds"], "there is nothing to delete")
+	assert.Len(t, fake.posts[writes]["insertTranslationRule"], 1)
+	assert.NotEqual(t, state.ID, state2.ID)
+	assert.Equal(t, "jcGroups.attributes.other", state2.Attributes["source"])
+	assert.Equal(t, []string{state2.Attributes["rule_id"]}, nonDefaultRuleIds(fake))
+	assert.True(t, planIsClean(scimPlan(t, state2, cfg2, config)))
+}
+
+// A refresh that finds the rule gone drops it from state, so the next plan is a create.
+func TestScimAttributeMappingRuleDeletedOnJumpCloudSideIsPlannedAsCreate(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+	state := createdMapping(t, config, mappingConfig(testGroupAttrSrc))
+	fake.rules = fake.rules[:2]
+
+	d := resourceScimAttributeMapping().Data(state)
+	require.NoError(t, resourceScimAttributeMappingRead(d, config))
+	assert.Empty(t, d.Id(), "a rule that is gone must leave state")
+}
+
+// importedDefault reads the connector default r1 into state, as `terraform import` does.
+func importedDefault(t *testing.T, config interface{}) *terraform.InstanceState {
+	t.Helper()
+	d := resourceScimAttributeMapping().Data(&terraform.InstanceState{ID: testIdmsId + "/r1"})
+	require.NoError(t, resourceScimAttributeMappingRead(d, config))
+	return d.State()
+}
+
+// An imported default whose config matches it needs no change at all.
+func TestScimAttributeMappingImportedDefaultWithMatchingConfigIsClean(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	state := importedDefault(t, config)
+	cfg := map[string]interface{}{
+		"idms_id": testIdmsId, "destination": "userName", "source": "email", "source_type": "PATH",
+	}
+	assert.True(t, planIsClean(scimPlan(t, state, cfg, config)))
+	assert.Empty(t, fake.posts)
+}
+
+// Changing an imported default is the same delete+insert the console sends when it edits one.
+func TestScimAttributeMappingChangingImportedDefaultReplacesIt(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	state := importedDefault(t, config)
+	cfg := map[string]interface{}{
+		"idms_id": testIdmsId, "destination": "userName", "source": "employeeIdentifier", "source_type": "PATH",
+	}
+	state2, err := scimApply(t, state, cfg, config)
+	require.NoError(t, err)
+
+	require.Len(t, fake.posts, 1)
+	assert.Equal(t, []interface{}{"r1"}, fake.posts[0]["deleteTranslationRuleObjectIds"])
+	assert.Len(t, fake.posts[0]["insertTranslationRule"], 1)
+	assert.NotEqual(t, testIdmsId+"/r1", state2.ID)
+	assert.Equal(t, "employeeIdentifier", state2.Attributes["source"])
+	assert.NotNil(t, findScimRuleById(fake.rules, "r2"), "other defaults are untouched")
+	assert.True(t, planIsClean(scimPlan(t, state2, cfg, config)))
 }

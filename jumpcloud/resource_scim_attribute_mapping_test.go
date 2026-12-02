@@ -39,6 +39,8 @@ type fakeIdms struct {
 	ignoreDeletes bool
 	// failWrites answers every bulk write with a 500 and applies nothing.
 	failWrites bool
+	// insertAsDefault flags every inserted rule `default: true`.
+	insertAsDefault bool
 	// forceAppliedOn, when set, replaces appliedOn on every inserted rule.
 	forceAppliedOn []interface{}
 	// totalOverride, when non-zero, is reported as totalCount.
@@ -104,7 +106,7 @@ func (f *fakeIdms) start() (*jcapiv2.Configuration, func()) {
 				f.rules = append(f.rules, map[string]interface{}{
 					"id": fmt.Sprintf("n%d", f.nextId), "source": rule["source"], "destination": rule["destination"],
 					"sourceType": rule["sourceType"], "direction": rule["direction"], "appliedOn": rule["appliedOn"],
-					"default": false, "required": false, "editable": true, "resourceObjectId": "",
+					"default": f.insertAsDefault, "required": false, "editable": true, "resourceObjectId": "",
 				})
 			}
 			for _, id := range body["deleteTranslationRuleObjectIds"].([]interface{}) {
@@ -335,9 +337,10 @@ func TestScimAttributeMappingCreateHonorsAppliedOn(t *testing.T) {
 	assert.Equal(t, "CONSTANT", insert["sourceType"])
 }
 
-// What happens with two rules for one destination hasn't been observed, so
-// Create must refuse instead of adding a second one. Nothing is written.
-func TestScimAttributeMappingCreateRefusesWhenDestinationAlreadyMapped(t *testing.T) {
+// A connector default for the destination is taken over: the console edits a default by
+// deleting it and inserting the replacement in one request, so Create does the same
+// instead of refusing, and the other defaults are left alone.
+func TestScimAttributeMappingCreateReplacesConnectorDefault(t *testing.T) {
 	fake := newFakeIdms(t)
 	config, closeServer := fake.start()
 	defer closeServer()
@@ -348,16 +351,65 @@ func TestScimAttributeMappingCreateRefusesWhenDestinationAlreadyMapped(t *testin
 		"source":      "employeeIdentifier",
 		"source_type": "PATH",
 	})
+	require.NoError(t, resourceScimAttributeMappingCreate(d, config))
+
+	require.Len(t, fake.posts, 1, "the take-over must be a single write")
+	assert.Equal(t, []interface{}{"r1"}, fake.posts[0]["deleteTranslationRuleObjectIds"])
+	insert := fake.posts[0]["insertTranslationRule"].([]interface{})
+	require.Len(t, insert, 1)
+	assert.Equal(t, "userName", insert[0].(map[string]interface{})["destination"])
+
+	assert.NotEqual(t, testIdmsId+"/r1", d.Id())
+	assert.Equal(t, "employeeIdentifier", d.Get("source"))
+	var forUserName []string
+	for _, rule := range fake.rules {
+		if rule["destination"] == "userName" {
+			forUserName = append(forUserName, rule["id"].(string))
+		}
+	}
+	assert.Equal(t, []string{d.Get("rule_id").(string)}, forUserName, "r1 is replaced, not duplicated")
+	assert.NotNil(t, findScimRuleById(fake.rules, "r2"), "other defaults are untouched")
+}
+
+// Whether the console flags a replacement for a default destination as a default hasn't
+// been observed, so the new rule is found by its new id, not by its flag.
+func TestScimAttributeMappingCreateFindsReplacementFlaggedAsDefault(t *testing.T) {
+	fake := newFakeIdms(t)
+	fake.insertAsDefault = true
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	d := scimMappingData(t, map[string]interface{}{
+		"idms_id":     testIdmsId,
+		"destination": "userName",
+		"source":      "employeeIdentifier",
+		"source_type": "PATH",
+	})
+	require.NoError(t, resourceScimAttributeMappingCreate(d, config))
+	assert.NotEqual(t, testIdmsId+"/r1", d.Id())
+	assert.Equal(t, "employeeIdentifier", d.Get("source"))
+}
+
+// Two defaults for one destination: don't guess which to replace. Nothing is written.
+func TestScimAttributeMappingCreateRefusesAmbiguousDefaults(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+	fake.rules = append(fake.rules, map[string]interface{}{
+		"id": "r3", "source": "email2", "destination": "userName", "sourceType": "PATH",
+		"default": true, "direction": "EXPORT", "appliedOn": []interface{}{"CREATE", "UPDATE"},
+	})
+
+	d := scimMappingData(t, map[string]interface{}{
+		"idms_id":     testIdmsId,
+		"destination": "userName",
+		"source":      "employeeIdentifier",
+		"source_type": "PATH",
+	})
 	err := resourceScimAttributeMappingCreate(d, config)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `already has a mapping for "userName"`)
-	// r1 is a connector default: import and delete both refuse it, so the error must
-	// point to the Provisioning tab instead of suggesting either.
-	assert.Contains(t, err.Error(), "connector's own default mapping")
-	assert.Contains(t, err.Error(), "Provisioning tab")
-	assert.NotContains(t, err.Error(), "terraform import")
-	assert.NotContains(t, err.Error(), "remove it first")
+	assert.Contains(t, err.Error(), "won't guess which to replace")
 	assert.Empty(t, fake.posts, "no write should be sent")
 	assert.Empty(t, d.Id())
 }
@@ -429,17 +481,19 @@ func TestScimAttributeMappingReadRemovesMissingRuleFromState(t *testing.T) {
 	assert.Empty(t, d.Id())
 }
 
-func TestScimAttributeMappingReadRefusesConnectorDefaultRules(t *testing.T) {
+// A connector default can be read, so it can be imported; changing it afterwards replaces it.
+func TestScimAttributeMappingReadAcceptsConnectorDefaultRules(t *testing.T) {
 	fake := newFakeIdms(t)
 	config, closeServer := fake.start()
 	defer closeServer()
 
 	d := schema.TestResourceDataRaw(t, resourceScimAttributeMapping().Schema, map[string]interface{}{})
 	d.SetId(testIdmsId + "/r1")
-	err := resourceScimAttributeMappingRead(d, config)
+	require.NoError(t, resourceScimAttributeMappingRead(d, config))
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "connector's own default")
+	assert.Equal(t, "r1", d.Get("rule_id"))
+	assert.Equal(t, "userName", d.Get("destination"))
+	assert.Equal(t, "email", d.Get("source"))
 }
 
 // A truncated list would make an existing rule look deleted, so a short list
