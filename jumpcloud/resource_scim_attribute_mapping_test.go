@@ -35,6 +35,12 @@ type fakeIdms struct {
 	posts    []map[string]interface{}
 	gets     int
 	dropAdds bool // accept inserts but never list them
+	// ignoreDeletes accepts deletes but leaves the rules in place.
+	ignoreDeletes bool
+	// failWrites answers every bulk write with a 500 and applies nothing.
+	failWrites bool
+	// forceAppliedOn, when set, replaces appliedOn on every inserted rule.
+	forceAppliedOn []interface{}
 	// totalOverride, when non-zero, is reported as totalCount.
 	totalOverride int
 	// rawList, when set, is returned as the whole list response instead of the rules.
@@ -81,11 +87,19 @@ func (f *fakeIdms) start() (*jcapiv2.Configuration, func()) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.posts = append(f.posts, body)
+			if f.failWrites {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"boom"}`))
+				return
+			}
 			for _, item := range body["insertTranslationRule"].([]interface{}) {
 				if f.dropAdds {
 					continue
 				}
 				rule := item.(map[string]interface{})
+				if f.forceAppliedOn != nil {
+					rule["appliedOn"] = f.forceAppliedOn
+				}
 				f.nextId++
 				f.rules = append(f.rules, map[string]interface{}{
 					"id": fmt.Sprintf("n%d", f.nextId), "source": rule["source"], "destination": rule["destination"],
@@ -94,6 +108,9 @@ func (f *fakeIdms) start() (*jcapiv2.Configuration, func()) {
 				})
 			}
 			for _, id := range body["deleteTranslationRuleObjectIds"].([]interface{}) {
+				if f.ignoreDeletes {
+					break
+				}
 				kept := f.rules[:0:0]
 				for _, rule := range f.rules {
 					if rule["id"] != id {
