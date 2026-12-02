@@ -3,6 +3,7 @@ package jumpcloud
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"sort"
@@ -22,9 +23,9 @@ const (
 	scimRuleResourceType = "USER"
 )
 
-// idmsLocks serializes Create per provisioning config (IDMS id) within this provider
-// process. Terraform runs independent resources in parallel, and Create is a
-// list, check, insert, read-back sequence over one shared rule list: without this, two
+// idmsLocks serializes Create and Update per provisioning config (IDMS id) within this
+// provider process. Terraform runs independent resources in parallel, and each is a
+// list, check, write, read-back sequence over one shared rule list: without this, two
 // mappings for the same destination could both pass the duplicate check, or each could
 // mistake the other's new rule for its own. It cannot serialize separate Terraform runs.
 var idmsLocks sync.Map // idms id -> *sync.Mutex
@@ -46,23 +47,38 @@ func lockIdms(idmsId string) (unlock func()) {
 //	     "updateTranslationRule":[...], "deleteTranslationRuleObjectIds":[...],
 //	     "resourceType":"USER"}
 //
-// Only insert and delete were captured, so there is no Update: every field is
-// ForceNew and a change replaces the rule. A rule's id is not in any captured
-// write response, so Create re-lists the rules and picks out the new one.
+// The console edits a mapping in one of two captured ways. Changing the source, with the
+// destination staying put, is an in-place update that keeps the rule's id:
+//
+//	"updateTranslationRule":[{"id":"<rule id>","translationRule":{"appliedOn":[...],
+//	     "destination":"...","source":"...","sourceType":"..."}}]
+//
+// Changing the destination deletes the rule and inserts a new one in one request. Update
+// does the first, so changing source, source_type or applied_on is one request and the rule
+// keeps its id; changing idms_id or destination forces a new resource. A connector default
+// is a rule like any other, so Create for a destination that has one edits it in place and
+// takes over its id, which is also what importing it and then changing it does. The write
+// response lists inserted rules with their ids; when it has no body, the rules are
+// re-listed and the new one is picked out. The `default` flag is set by the server and is
+// informational: a rule keeps it across edits, so it is never used to pick or reject a rule.
 func resourceScimAttributeMapping() *schema.Resource {
 	return &schema.Resource{
 		Description: "Manages one attribute mapping on the Provisioning (SCIM) tab of a " +
 			"JumpCloud application, e.g. mapping a group's custom attribute to a " +
 			"downstream user attribute. Built from captured browser requests against " +
 			"the console's IDMS API -- not documented anywhere else.\n\n" +
-			"Only the `USER` resource type is supported. Rules the connector ships " +
-			"with (`default: true` in the API) can't be managed here. Changing any " +
-			"argument replaces the rule, because no update call has been captured. " +
+			"Only the `USER` resource type is supported. A destination that has one of " +
+			"the connector's own default mappings (`default: true` in the API, an " +
+			"informational flag) can be taken over: creating a mapping for it edits that " +
+			"rule in place, as does importing it and changing it. Changing `source`, " +
+			"`source_type` or `applied_on` edits the rule in place with one request and " +
+			"keeps its id; changing `idms_id` or `destination` replaces the resource. " +
 			"Mapping changes may need a resync from the console before they reach " +
 			"the downstream application; the console's resync endpoint is " +
 			"rate-limited and is not called by this resource.",
 		Create: resourceScimAttributeMappingCreate,
 		Read:   resourceScimAttributeMappingRead,
+		Update: resourceScimAttributeMappingUpdate,
 		Delete: resourceScimAttributeMappingDelete,
 		Importer: &schema.ResourceImporter{
 			State: schema.ImportStatePassthrough,
@@ -91,13 +107,11 @@ func resourceScimAttributeMapping() *schema.Resource {
 					"for `EXPR`, an expression in JumpCloud's mapping language.",
 				Type:     schema.TypeString,
 				Required: true,
-				ForceNew: true,
 			},
 			"source_type": {
 				Description:  "`PATH`, `CONSTANT` or `EXPR`.",
 				Type:         schema.TypeString,
 				Required:     true,
-				ForceNew:     true,
 				ValidateFunc: validation.StringInSlice([]string{"PATH", "CONSTANT", "EXPR"}, false),
 			},
 			"applied_on": {
@@ -107,7 +121,6 @@ func resourceScimAttributeMapping() *schema.Resource {
 				Type:     schema.TypeSet,
 				Optional: true,
 				Computed: true,
-				ForceNew: true,
 				// The SDK reports an empty set as unset, so an explicit `applied_on = []`
 				// would silently become the default of both. Reject it instead.
 				MinItems: 1,
@@ -117,7 +130,7 @@ func resourceScimAttributeMapping() *schema.Resource {
 				},
 			},
 			"rule_id": {
-				Description: "The rule's own id, as used in the delete call.",
+				Description: "The rule's own id, as used in the update and delete calls.",
 				Type:        schema.TypeString,
 				Computed:    true,
 			},
@@ -171,10 +184,15 @@ func idmsListTranslationRules(basePath string, headers map[string]string, idmsId
 	return rules, nil
 }
 
-// idmsWriteTranslationRules sends one bulk diff of rules to a provisioning config.
-func idmsWriteTranslationRules(basePath string, headers map[string]string, idmsId string, insert []interface{}, deleteIds []string) error {
+// idmsWriteTranslationRules sends one bulk diff of rules to a provisioning config and returns
+// the response, which is {"insertedTranslationRules":[...],"updatedTranslationRules":[...],
+// "deletedTranslationRuleObjectIds":[...]}, or nil for an empty body.
+func idmsWriteTranslationRules(basePath string, headers map[string]string, idmsId string, insert, update []interface{}, deleteIds []string) (map[string]interface{}, error) {
 	if insert == nil {
 		insert = []interface{}{}
+	}
+	if update == nil {
+		update = []interface{}{}
 	}
 	if deleteIds == nil {
 		deleteIds = []string{}
@@ -182,11 +200,36 @@ func idmsWriteTranslationRules(basePath string, headers map[string]string, idmsI
 	body := map[string]interface{}{
 		"deleteTranslationRuleObjectIds": deleteIds,
 		"insertTranslationRule":          insert,
-		"updateTranslationRule":          []interface{}{},
+		"updateTranslationRule":          update,
 		"resourceType":                   scimRuleResourceType,
 	}
-	_, err := jcWriteRaw(http.MethodPost, basePath, headers, "/idms/"+idmsId+"/bulk-translation-rules", body)
-	return err
+	return jcWriteRaw(http.MethodPost, basePath, headers, "/idms/"+idmsId+"/bulk-translation-rules", body)
+}
+
+// scimInsertedRuleId returns the id of the one rule a write response reports as inserted, or
+// "" when the response doesn't report any (an empty body). A response that reports something
+// else is an error rather than a guess.
+func scimInsertedRuleId(resp map[string]interface{}) (string, error) {
+	raw := resp["insertedTranslationRules"]
+	if raw == nil {
+		return "", nil
+	}
+	list, ok := raw.([]interface{})
+	if !ok {
+		return "", errors.New("the response's insertedTranslationRules is not a list")
+	}
+	switch len(list) {
+	case 0:
+		return "", nil
+	case 1:
+		rule, _ := list[0].(map[string]interface{})
+		if id := scimRuleString(rule, "id"); id != "" {
+			return id, nil
+		}
+		return "", errors.New("the response's inserted rule has no id")
+	default:
+		return "", fmt.Errorf("the response lists %d inserted rules instead of one", len(list))
+	}
 }
 
 func scimRuleString(rule map[string]interface{}, key string) string {
@@ -202,45 +245,108 @@ func findScimRuleById(rules []map[string]interface{}, ruleId string) map[string]
 	return nil
 }
 
-func resourceScimAttributeMappingCreate(d *schema.ResourceData, meta interface{}) error {
-	config := meta.(*jcapiv2.Configuration)
+// scimOtherRuleFor returns a rule other than exceptId that maps destination, or nil.
+func scimOtherRuleFor(rules []map[string]interface{}, destination, exceptId string) map[string]interface{} {
+	for _, rule := range rules {
+		if scimRuleString(rule, "id") != exceptId && scimRuleString(rule, "destination") == destination {
+			return rule
+		}
+	}
+	return nil
+}
+
+// scimUpdateEntry is one updateTranslationRule item as the console sends it when a mapping's
+// source is edited: the rule id and the four editable fields, nothing else.
+func scimUpdateEntry(ruleId, destination, source, sourceType string, appliedOn []string) map[string]interface{} {
+	return map[string]interface{}{
+		"id": ruleId,
+		"translationRule": map[string]interface{}{
+			"appliedOn":   appliedOn,
+			"destination": destination,
+			"source":      source,
+			"sourceType":  sourceType,
+		},
+	}
+}
+
+// scimRuleMatches reports whether a listed rule is stored as the given mapping.
+func scimRuleMatches(rule map[string]interface{}, destination, source, sourceType string, appliedOn []string) bool {
+	return scimRuleString(rule, "destination") == destination &&
+		scimRuleString(rule, "source") == source &&
+		scimRuleString(rule, "sourceType") == sourceType &&
+		scimRuleString(rule, "direction") == scimRuleDirection &&
+		sameStrings(stringSliceFromAny(rule["appliedOn"]), appliedOn)
+}
+
+// scimEditRuleInPlace edits an existing rule to the requested values with one
+// updateTranslationRule write, as the console does, and keeps its id. It writes nothing if
+// the rule already has them. Nothing is trusted until a re-list shows the rule, under the
+// same id, stored as sent. The caller holds the per-IDMS lock.
+func scimEditRuleInPlace(config *jcapiv2.Configuration, idmsId string, rule map[string]interface{}, destination, source, sourceType string, appliedOn []string) error {
 	headers := config.DefaultHeader
-
-	idmsId := d.Get("idms_id").(string)
-	destination := d.Get("destination").(string)
-	source := d.Get("source").(string)
-	sourceType := d.Get("source_type").(string)
-
-	appliedOn := []string{"CREATE", "UPDATE"}
-	if v, ok := d.GetOk("applied_on"); ok {
-		appliedOn = setToStrings(v.(*schema.Set))
+	ruleId := scimRuleString(rule, "id")
+	if scimRuleMatches(rule, destination, source, sourceType, appliedOn) {
+		return nil
 	}
 
-	// Hold the lock across the whole list, check, insert and read-back sequence.
-	unlock := lockIdms(idmsId)
-	defer unlock()
-
-	before, err := idmsListTranslationRules(config.BasePath, headers, idmsId)
-	if err != nil {
+	update := []interface{}{scimUpdateEntry(ruleId, destination, source, sourceType, appliedOn)}
+	if _, err := idmsWriteTranslationRules(config.BasePath, headers, idmsId, nil, update, nil); err != nil {
 		return err
 	}
-	// What happens with two rules for one destination hasn't been observed, so
-	// refuse to create one rather than guess which would win.
+	after, err := idmsListTranslationRules(config.BasePath, headers, idmsId)
+	if err != nil {
+		return fmt.Errorf("the edit of rule %s was sent but couldn't be checked: %w", ruleId, err)
+	}
+	got := findScimRuleById(after, ruleId)
+	if got == nil {
+		return fmt.Errorf("the edit of rule %s was sent but the rule is no longer in %s; check the Provisioning tab", ruleId, idmsId)
+	}
+	if !scimRuleMatches(got, destination, source, sourceType, appliedOn) {
+		return fmt.Errorf("the edit of rule %s was sent, but it isn't stored as sent (destination %q, source %q, source type %q, applied on %v); check the Provisioning tab",
+			ruleId, scimRuleString(got, "destination"), scimRuleString(got, "source"), scimRuleString(got, "sourceType"), stringSliceFromAny(got["appliedOn"]))
+	}
+	return nil
+}
+
+// scimCreateRule makes a mapping exist for a destination and returns its rule id. before is
+// the current rule list, and the caller holds the per-IDMS lock.
+//
+// A destination that already has a connector default (a rule flagged `default: true`, an
+// informational flag) takes that rule over: it is edited in place, as the console edits
+// one, and its id is the mapping's. Anything else that already maps the destination is
+// refused, and so is more than one default: what the API does with two rules for one
+// destination hasn't been observed, and this won't guess which to edit.
+//
+// Otherwise one rule is inserted. Its id comes from the write response. If the response
+// has no body it is the one rule whose id wasn't in the first list and that matches every
+// field sent. Either way it must be listed, stored as sent.
+func scimCreateRule(config *jcapiv2.Configuration, idmsId string, before []map[string]interface{}, destination, source, sourceType string, appliedOn []string) (string, error) {
+	headers := config.DefaultHeader
+
+	var defaults []map[string]interface{}
+	for _, rule := range before {
+		if scimRuleString(rule, "destination") != destination {
+			continue
+		}
+		if !boolOr(rule["default"], false) {
+			id := scimRuleString(rule, "id")
+			return "", fmt.Errorf("%s already has a mapping for %q (rule %s, source %q); remove it first, or import it with `terraform import <address> %s/%s`",
+				idmsId, destination, id, scimRuleString(rule, "source"), idmsId, id)
+		}
+		defaults = append(defaults, rule)
+	}
+	switch len(defaults) {
+	case 0:
+	case 1:
+		return scimRuleString(defaults[0], "id"), scimEditRuleInPlace(config, idmsId, defaults[0], destination, source, sourceType, appliedOn)
+	default:
+		return "", fmt.Errorf("%s has %d connector default mappings for %q; this resource won't guess which to edit. Check the Provisioning tab", idmsId, len(defaults), destination)
+	}
+
 	existing := map[string]bool{}
 	for _, rule := range before {
 		existing[scimRuleString(rule, "id")] = true
-		if scimRuleString(rule, "destination") == destination {
-			// A connector default can't be imported or deleted by this resource, so the
-			// import-or-remove advice only fits a rule that was added by hand.
-			if boolOr(rule["default"], false) {
-				return fmt.Errorf("%s already has a mapping for %q (rule %s, source %q), which is one of the connector's own default mappings; this resource can neither import nor remove it. Change or remove it on the application's Provisioning tab instead",
-					idmsId, destination, scimRuleString(rule, "id"), scimRuleString(rule, "source"))
-			}
-			return fmt.Errorf("%s already has a mapping for %q (rule %s, source %q); remove it first, or import it with `terraform import <address> %s/%s`",
-				idmsId, destination, scimRuleString(rule, "id"), scimRuleString(rule, "source"), idmsId, scimRuleString(rule, "id"))
-		}
 	}
-
 	insert := []interface{}{map[string]interface{}{
 		"appliedOn":    appliedOn,
 		"destination":  destination,
@@ -249,34 +355,66 @@ func resourceScimAttributeMappingCreate(d *schema.ResourceData, meta interface{}
 		"sourceType":   sourceType,
 		"resourceType": scimRuleResourceType,
 	}}
-	if err := idmsWriteTranslationRules(config.BasePath, headers, idmsId, insert, nil); err != nil {
-		return err
+	resp, err := idmsWriteTranslationRules(config.BasePath, headers, idmsId, insert, nil, nil)
+	if err != nil {
+		return "", err
 	}
-
-	// No captured write response carries the new rule's id, so find it as the
-	// one new, non-default rule that matches what was just sent.
+	insertedId, err := scimInsertedRuleId(resp)
+	if err != nil {
+		return "", fmt.Errorf("the mapping was sent, but %w; check the Provisioning tab", err)
+	}
 	after, err := idmsListTranslationRules(config.BasePath, headers, idmsId)
 	if err != nil {
-		return fmt.Errorf("the mapping was created but its id couldn't be read back: %w", err)
+		return "", fmt.Errorf("the mapping was sent but couldn't be checked: %w", err)
+	}
+
+	if insertedId != "" {
+		rule := findScimRuleById(after, insertedId)
+		if rule == nil {
+			return "", fmt.Errorf("the mapping was sent and rule %s was reported inserted, but it isn't in %s; check the Provisioning tab", insertedId, idmsId)
+		}
+		if !scimRuleMatches(rule, destination, source, sourceType, appliedOn) {
+			return "", fmt.Errorf("the mapping was sent, but rule %s isn't stored as sent (destination %q, source %q, source type %q, applied on %v); check the Provisioning tab",
+				insertedId, scimRuleString(rule, "destination"), scimRuleString(rule, "source"), scimRuleString(rule, "sourceType"), stringSliceFromAny(rule["appliedOn"]))
+		}
+		return insertedId, nil
 	}
 	var created []string
 	for _, rule := range after {
 		id := scimRuleString(rule, "id")
-		if existing[id] || boolOr(rule["default"], false) {
-			continue
-		}
-		if scimRuleString(rule, "destination") == destination &&
-			scimRuleString(rule, "source") == source &&
-			scimRuleString(rule, "sourceType") == sourceType &&
-			scimRuleString(rule, "direction") == scimRuleDirection {
+		if !existing[id] && scimRuleMatches(rule, destination, source, sourceType, appliedOn) {
 			created = append(created, id)
 		}
 	}
 	if len(created) != 1 {
-		return fmt.Errorf("the mapping was sent, but %d new matching rules were found in %s instead of one; check the Provisioning tab and import or remove the result", len(created), idmsId)
+		return "", fmt.Errorf("the mapping was sent, but %d new matching rules were found in %s instead of one; check the Provisioning tab and import or remove the result", len(created), idmsId)
+	}
+	return created[0], nil
+}
+
+func resourceScimAttributeMappingCreate(d *schema.ResourceData, meta interface{}) error {
+	config := meta.(*jcapiv2.Configuration)
+
+	idmsId := d.Get("idms_id").(string)
+	appliedOn := []string{"CREATE", "UPDATE"}
+	if v, ok := d.GetOk("applied_on"); ok {
+		appliedOn = setToStrings(v.(*schema.Set))
 	}
 
-	d.SetId(idmsId + "/" + created[0])
+	// Hold the lock across the whole list, check, write and read-back sequence.
+	unlock := lockIdms(idmsId)
+	defer unlock()
+
+	before, err := idmsListTranslationRules(config.BasePath, config.DefaultHeader, idmsId)
+	if err != nil {
+		return err
+	}
+	ruleId, err := scimCreateRule(config, idmsId, before, d.Get("destination").(string),
+		d.Get("source").(string), d.Get("source_type").(string), appliedOn)
+	if err != nil {
+		return err
+	}
+	d.SetId(idmsId + "/" + ruleId)
 	return resourceScimAttributeMappingRead(d, meta)
 }
 
@@ -302,10 +440,6 @@ func resourceScimAttributeMappingRead(d *schema.ResourceData, meta interface{}) 
 		d.SetId("")
 		return nil
 	}
-	if boolOr(rule["default"], false) {
-		return fmt.Errorf("rule %s is one of the connector's own default mappings; those can't be managed with this resource", ruleId)
-	}
-
 	for k, v := range map[string]interface{}{
 		"idms_id":     idmsId,
 		"rule_id":     ruleId,
@@ -319,6 +453,72 @@ func resourceScimAttributeMappingRead(d *schema.ResourceData, meta interface{}) 
 		}
 	}
 	return nil
+}
+
+// resourceScimAttributeMappingUpdate edits a mapping in place, as the console edits a source:
+// one updateTranslationRule write, and the rule keeps its id. destination and idms_id force
+// a new resource, so after a refresh only source, source_type and applied_on get here. With
+// stale state a changed destination can get here too, and the edit moves the rule back to the
+// configured one.
+//
+// It runs in partial mode: a failed Update otherwise saves the planned values, and the next
+// plan would come back clean over a rule JumpCloud never changed. The state takes the new
+// values only once a re-list has confirmed them; every earlier error keeps the old values,
+// so the change shows up in the next plan again.
+//
+// A rule that was deleted in JumpCloud since the last refresh is just a new rule: it is
+// created again, which is the one case where the id changes.
+func resourceScimAttributeMappingUpdate(d *schema.ResourceData, meta interface{}) error {
+	config := meta.(*jcapiv2.Configuration)
+
+	d.Partial(true)
+
+	idmsId, oldRuleId, err := parseScimMappingId(d.Id())
+	if err != nil {
+		return err
+	}
+	destination := d.Get("destination").(string)
+	source := d.Get("source").(string)
+	sourceType := d.Get("source_type").(string)
+	appliedOn := []string{"CREATE", "UPDATE"}
+	if v, ok := d.GetOk("applied_on"); ok {
+		appliedOn = setToStrings(v.(*schema.Set))
+	}
+
+	unlock := lockIdms(idmsId)
+	defer unlock()
+
+	before, err := idmsListTranslationRules(config.BasePath, config.DefaultHeader, idmsId)
+	if err != nil {
+		return err
+	}
+	ruleId := oldRuleId
+	rule := findScimRuleById(before, oldRuleId)
+	switch {
+	case rule == nil:
+		ruleId, err = scimCreateRule(config, idmsId, before, destination, source, sourceType, appliedOn)
+	default:
+		// The update call carries the destination, so if the rule's destination was changed
+		// outside Terraform (state wasn't refreshed, or it changed since), the edit sends the
+		// configured one and moves the rule back: the configuration is the source of truth.
+		// The one thing it won't do is move it onto a destination another rule already maps.
+		if got := scimRuleString(rule, "destination"); got != destination {
+			if holder := scimOtherRuleFor(before, destination, oldRuleId); holder != nil {
+				err = fmt.Errorf("rule %s was moved to %q outside Terraform, and rule %s now maps %q, so moving it back would give %q two rules; check the Provisioning tab",
+					oldRuleId, got, scimRuleString(holder, "id"), destination, destination)
+				break
+			}
+			log.Printf("[WARN] scim mapping %s: rule %s maps %q, not the configured %q (changed outside Terraform); moving it back", d.Id(), oldRuleId, got, destination)
+		}
+		err = scimEditRuleInPlace(config, idmsId, rule, destination, source, sourceType, appliedOn)
+	}
+	if err != nil {
+		return fmt.Errorf("%w; Terraform state still has rule %s with its old values", err, oldRuleId)
+	}
+
+	d.SetId(idmsId + "/" + ruleId)
+	d.Partial(false)
+	return resourceScimAttributeMappingRead(d, meta)
 }
 
 func resourceScimAttributeMappingDelete(d *schema.ResourceData, meta interface{}) error {
@@ -339,15 +539,29 @@ func resourceScimAttributeMappingDelete(d *schema.ResourceData, meta interface{}
 		}
 		return err
 	}
-	rule := findScimRuleById(rules, ruleId)
-	if rule == nil {
+	if findScimRuleById(rules, ruleId) == nil {
 		return nil
 	}
-	if boolOr(rule["default"], false) {
-		return fmt.Errorf("rule %s is one of the connector's own default mappings; refusing to delete it", ruleId)
-	}
+	// The `default` flag is not a restriction, so it isn't checked here: the server sets it, a
+	// rule keeps it across edits, and a rule flagged default is deleted like any other.
+	_, err = idmsWriteTranslationRules(config.BasePath, headers, idmsId, nil, nil, []string{ruleId})
+	return err
+}
 
-	return idmsWriteTranslationRules(config.BasePath, headers, idmsId, nil, []string{ruleId})
+// sameStrings reports whether a and b hold the same values, ignoring order.
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := append([]string(nil), a...), append([]string(nil), b...)
+	sort.Strings(x)
+	sort.Strings(y)
+	for i := range x {
+		if x[i] != y[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func setToStrings(s *schema.Set) []string {

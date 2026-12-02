@@ -26,7 +26,10 @@ const (
 // endpoints, shaped after captured responses: a list of
 // {"totalCount":N,"translationRules":[...]} and a bulk POST taking
 // insert/update/delete lists. Rules start with two connector defaults, like a
-// real provisioning config.
+// real provisioning config. Like the real server it answers a write with
+// {"insertedTranslationRules":[...],"updatedTranslationRules":[...],"deletedTranslationRuleObjectIds":[...]},
+// and an update changes only source, sourceType, destination and appliedOn: the rule keeps its
+// id and its `default` flag, as in the captures.
 type fakeIdms struct {
 	t        *testing.T
 	mu       sync.Mutex // guards the fields below; the server handles requests concurrently
@@ -35,6 +38,25 @@ type fakeIdms struct {
 	posts    []map[string]interface{}
 	gets     int
 	dropAdds bool // accept inserts but never list them
+	// ignoreUpdates accepts updates but leaves the rules as they were.
+	ignoreUpdates bool
+	// removeOnUpdate accepts updates but then drops the updated rules from the list.
+	removeOnUpdate bool
+	// failWrites answers every bulk write with a 500 and applies nothing.
+	failWrites bool
+	// insertAsDefault flags every inserted rule `default: true`: the server sets the flag, and
+	// a replacement inserted by the console came back flagged default in a capture.
+	insertAsDefault bool
+	// noWriteBody answers a write with 204 and no body, which carries no new rule id.
+	noWriteBody bool
+	// bodyOnlyAdds reports inserted rules in the write response but never lists them.
+	bodyOnlyAdds bool
+	// lookalike also lists a second, identical rule for every insert, as another run
+	// writing the same mapping at the same moment would.
+	lookalike bool
+
+	// forceAppliedOn, when set, replaces appliedOn on every inserted rule.
+	forceAppliedOn []interface{}
 	// totalOverride, when non-zero, is reported as totalCount.
 	totalOverride int
 	// rawList, when set, is returned as the whole list response instead of the rules.
@@ -81,19 +103,73 @@ func (f *fakeIdms) start() (*jcapiv2.Configuration, func()) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.posts = append(f.posts, body)
+			if f.failWrites {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"boom"}`))
+				return
+			}
+			inserted := []interface{}{}
 			for _, item := range body["insertTranslationRule"].([]interface{}) {
 				if f.dropAdds {
 					continue
 				}
 				rule := item.(map[string]interface{})
+				if f.forceAppliedOn != nil {
+					rule["appliedOn"] = f.forceAppliedOn
+				}
 				f.nextId++
-				f.rules = append(f.rules, map[string]interface{}{
+				stored := map[string]interface{}{
 					"id": fmt.Sprintf("n%d", f.nextId), "source": rule["source"], "destination": rule["destination"],
 					"sourceType": rule["sourceType"], "direction": rule["direction"], "appliedOn": rule["appliedOn"],
-					"default": false, "required": false, "editable": true, "resourceObjectId": "",
-				})
+					"default": f.insertAsDefault, "required": false, "editable": true, "resourceObjectId": "",
+				}
+				inserted = append(inserted, stored)
+				if f.bodyOnlyAdds {
+					continue
+				}
+				f.rules = append(f.rules, stored)
+				if f.lookalike {
+					f.nextId++
+					twin := map[string]interface{}{}
+					for k, v := range stored {
+						twin[k] = v
+					}
+					twin["id"] = fmt.Sprintf("n%d", f.nextId)
+					f.rules = append(f.rules, twin)
+				}
 			}
+			updated := []interface{}{}
+			for _, item := range body["updateTranslationRule"].([]interface{}) {
+				if f.ignoreUpdates {
+					break
+				}
+				entry := item.(map[string]interface{})
+				change := entry["translationRule"].(map[string]interface{})
+				for _, rule := range f.rules {
+					if rule["id"] != entry["id"] {
+						continue
+					}
+					for _, k := range []string{"source", "sourceType", "destination", "appliedOn"} {
+						rule[k] = change[k]
+					}
+					if f.forceAppliedOn != nil {
+						rule["appliedOn"] = f.forceAppliedOn
+					}
+					updated = append(updated, rule)
+				}
+				if f.removeOnUpdate {
+					kept := f.rules[:0:0]
+					for _, rule := range f.rules {
+						if rule["id"] != entry["id"] {
+							kept = append(kept, rule)
+						}
+					}
+					f.rules = kept
+				}
+			}
+			deleted := []interface{}{}
 			for _, id := range body["deleteTranslationRuleObjectIds"].([]interface{}) {
+				deleted = append(deleted, id)
 				kept := f.rules[:0:0]
 				for _, rule := range f.rules {
 					if rule["id"] != id {
@@ -102,7 +178,15 @@ func (f *fakeIdms) start() (*jcapiv2.Configuration, func()) {
 				}
 				f.rules = kept
 			}
-			w.WriteHeader(http.StatusNoContent)
+			if f.noWriteBody {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"insertedTranslationRules":        inserted,
+				"updatedTranslationRules":         updated,
+				"deletedTranslationRuleObjectIds": deleted,
+			})
 		default:
 			f.t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
@@ -318,9 +402,10 @@ func TestScimAttributeMappingCreateHonorsAppliedOn(t *testing.T) {
 	assert.Equal(t, "CONSTANT", insert["sourceType"])
 }
 
-// What happens with two rules for one destination hasn't been observed, so
-// Create must refuse instead of adding a second one. Nothing is written.
-func TestScimAttributeMappingCreateRefusesWhenDestinationAlreadyMapped(t *testing.T) {
+// A connector default for the destination is taken over: it is edited in place, as the console
+// edits one, with one updateTranslationRule write, and its id becomes the mapping's. That is an
+// implicit import and change in one step, not a refusal and not a delete and re-insert.
+func TestScimAttributeMappingCreateTakesOverConnectorDefaultInPlace(t *testing.T) {
 	fake := newFakeIdms(t)
 	config, closeServer := fake.start()
 	defer closeServer()
@@ -331,16 +416,129 @@ func TestScimAttributeMappingCreateRefusesWhenDestinationAlreadyMapped(t *testin
 		"source":      "employeeIdentifier",
 		"source_type": "PATH",
 	})
+	require.NoError(t, resourceScimAttributeMappingCreate(d, config))
+
+	require.Len(t, fake.posts, 1, "the take-over must be a single write")
+	assert.Equal(t, []interface{}{}, fake.posts[0]["insertTranslationRule"])
+	assert.Equal(t, []interface{}{}, fake.posts[0]["deleteTranslationRuleObjectIds"])
+	update := fake.posts[0]["updateTranslationRule"].([]interface{})
+	require.Len(t, update, 1)
+	assert.Equal(t, "r1", update[0].(map[string]interface{})["id"])
+
+	assert.Equal(t, testIdmsId+"/r1", d.Id(), "the default's id is the mapping's")
+	assert.Equal(t, "employeeIdentifier", d.Get("source"))
+	assert.Equal(t, "employeeIdentifier", findScimRuleById(fake.rules, "r1")["source"])
+	assert.Len(t, fake.rules, 2, "nothing was added or removed")
+	assert.NotNil(t, findScimRuleById(fake.rules, "r2"), "other defaults are untouched")
+}
+
+// A mapping that already equals the default is adopted without a write.
+func TestScimAttributeMappingCreateWithTheDefaultsOwnValuesWritesNothing(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	d := scimMappingData(t, map[string]interface{}{
+		"idms_id":     testIdmsId,
+		"destination": "userName",
+		"source":      "email",
+		"source_type": "PATH",
+	})
+	require.NoError(t, resourceScimAttributeMappingCreate(d, config))
+
+	assert.Empty(t, fake.posts, "nothing to change, nothing to send")
+	assert.Equal(t, testIdmsId+"/r1", d.Id())
+}
+
+// The server sets the `default` flag, so a rule this resource inserted can come back flagged
+// default. The new rule is found by its id, not its flag, with or without a response body.
+func TestScimAttributeMappingCreateFindsInsertedRuleFlaggedAsDefault(t *testing.T) {
+	for _, noBody := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noWriteBody=%v", noBody), func(t *testing.T) {
+			fake := newFakeIdms(t)
+			fake.insertAsDefault = true
+			fake.noWriteBody = noBody
+			config, closeServer := fake.start()
+			defer closeServer()
+
+			d := defaultRoleMapping(t)
+			require.NoError(t, resourceScimAttributeMappingCreate(d, config))
+			assert.Equal(t, testGroupAttrSrc, d.Get("source"))
+			assert.Equal(t, true, findScimRuleById(fake.rules, d.Get("rule_id").(string))["default"])
+		})
+	}
+}
+
+// A new rule is trusted only once the list shows it stored as sent, whether its id came from
+// the write response or from matching the list.
+func TestScimAttributeMappingCreateChecksTheInsertedRule(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(f *fakeIdms)
+		wantErr string
+	}{
+		{
+			name:    "stored with different applied_on",
+			prepare: func(f *fakeIdms) { f.forceAppliedOn = []interface{}{"CREATE", "UPDATE"} },
+			wantErr: "isn't stored as sent",
+		},
+		{
+			name:    "reported inserted but not listed",
+			prepare: func(f *fakeIdms) { f.bodyOnlyAdds = true },
+			wantErr: "but it isn't in",
+		},
+		{
+			name: "no response body, and stored with different applied_on",
+			prepare: func(f *fakeIdms) {
+				f.noWriteBody = true
+				f.forceAppliedOn = []interface{}{"CREATE", "UPDATE"}
+			},
+			wantErr: "0 new matching rules",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeIdms(t)
+			tc.prepare(fake)
+			config, closeServer := fake.start()
+			defer closeServer()
+
+			d := scimMappingData(t, map[string]interface{}{
+				"idms_id":     testIdmsId,
+				"destination": testDefaultRole,
+				"source":      testGroupAttrSrc,
+				"source_type": "PATH",
+				"applied_on":  []interface{}{"UPDATE"},
+			})
+			err := resourceScimAttributeMappingCreate(d, config)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.Empty(t, d.Id())
+		})
+	}
+}
+
+// Two defaults for one destination: don't guess which to replace. Nothing is written.
+func TestScimAttributeMappingCreateRefusesAmbiguousDefaults(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+	fake.rules = append(fake.rules, map[string]interface{}{
+		"id": "r3", "source": "email2", "destination": "userName", "sourceType": "PATH",
+		"default": true, "direction": "EXPORT", "appliedOn": []interface{}{"CREATE", "UPDATE"},
+	})
+
+	d := scimMappingData(t, map[string]interface{}{
+		"idms_id":     testIdmsId,
+		"destination": "userName",
+		"source":      "employeeIdentifier",
+		"source_type": "PATH",
+	})
 	err := resourceScimAttributeMappingCreate(d, config)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `already has a mapping for "userName"`)
-	// r1 is a connector default: import and delete both refuse it, so the error must
-	// point to the Provisioning tab instead of suggesting either.
-	assert.Contains(t, err.Error(), "connector's own default mapping")
-	assert.Contains(t, err.Error(), "Provisioning tab")
-	assert.NotContains(t, err.Error(), "terraform import")
-	assert.NotContains(t, err.Error(), "remove it first")
+	assert.Contains(t, err.Error(), "won't guess which to edit")
 	assert.Empty(t, fake.posts, "no write should be sent")
 	assert.Empty(t, d.Id())
 }
@@ -412,17 +610,19 @@ func TestScimAttributeMappingReadRemovesMissingRuleFromState(t *testing.T) {
 	assert.Empty(t, d.Id())
 }
 
-func TestScimAttributeMappingReadRefusesConnectorDefaultRules(t *testing.T) {
+// A connector default can be read, so it can be imported; changing it afterwards replaces it.
+func TestScimAttributeMappingReadAcceptsConnectorDefaultRules(t *testing.T) {
 	fake := newFakeIdms(t)
 	config, closeServer := fake.start()
 	defer closeServer()
 
 	d := schema.TestResourceDataRaw(t, resourceScimAttributeMapping().Schema, map[string]interface{}{})
 	d.SetId(testIdmsId + "/r1")
-	err := resourceScimAttributeMappingRead(d, config)
+	require.NoError(t, resourceScimAttributeMappingRead(d, config))
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "connector's own default")
+	assert.Equal(t, "r1", d.Get("rule_id"))
+	assert.Equal(t, "userName", d.Get("destination"))
+	assert.Equal(t, "email", d.Get("source"))
 }
 
 // A truncated list would make an existing rule look deleted, so a short list
@@ -487,15 +687,20 @@ func TestScimAttributeMappingDeleteSkipsRuleThatIsAlreadyGone(t *testing.T) {
 	assert.Empty(t, fake.posts, "an unknown id must not be sent to the API")
 }
 
-func TestScimAttributeMappingDeleteRefusesConnectorDefaultRules(t *testing.T) {
+// `default: true` is informational, not a restriction: the server sets it itself, so a managed
+// mapping can be flagged default. Such a rule is deleted like any other.
+func TestScimAttributeMappingDeleteDeletesRuleFlaggedDefault(t *testing.T) {
 	fake := newFakeIdms(t)
 	config, closeServer := fake.start()
 	defer closeServer()
 
 	d := schema.TestResourceDataRaw(t, resourceScimAttributeMapping().Schema, map[string]interface{}{})
 	d.SetId(testIdmsId + "/r2")
-	err := resourceScimAttributeMappingDelete(d, config)
+	require.NoError(t, resourceScimAttributeMappingDelete(d, config))
 
-	require.Error(t, err)
-	assert.Empty(t, fake.posts)
+	require.Len(t, fake.posts, 1)
+	assert.Equal(t, []interface{}{"r2"}, fake.posts[0]["deleteTranslationRuleObjectIds"])
+	assert.Equal(t, []interface{}{}, fake.posts[0]["insertTranslationRule"])
+	assert.Nil(t, findScimRuleById(fake.rules, "r2"), "the rule is gone")
+	assert.NotNil(t, findScimRuleById(fake.rules, "r1"), "other rules are untouched")
 }
