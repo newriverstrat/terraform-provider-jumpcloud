@@ -172,7 +172,22 @@ func TestScimAttributeMappingUpdateFailureKeepsOldState(t *testing.T) {
 			name:    "the new rule comes back with different applied_on",
 			cfg:     mappingConfig(testGroupAttrSrc, "UPDATE"),
 			prepare: func(f *fakeIdms) { f.forceAppliedOn = []interface{}{"CREATE", "UPDATE"} },
+			wantErr: "isn't stored as sent",
+		},
+		{
+			name: "no response body, and the new rule is listed with different applied_on",
+			cfg:  mappingConfig(testGroupAttrSrc, "UPDATE"),
+			prepare: func(f *fakeIdms) {
+				f.noWriteBody = true
+				f.forceAppliedOn = []interface{}{"CREATE", "UPDATE"}
+			},
 			wantErr: "0 new matching rules",
+		},
+		{
+			name:    "the response reports an inserted rule that is not listed",
+			cfg:     mappingConfig("jcGroups.attributes.other"),
+			prepare: func(f *fakeIdms) { f.bodyOnlyAdds = true },
+			wantErr: "but it isn't in",
 		},
 	}
 	for _, tc := range cases {
@@ -321,4 +336,103 @@ func TestScimAttributeMappingChangingImportedDefaultReplacesIt(t *testing.T) {
 	assert.Equal(t, "employeeIdentifier", state2.Attributes["source"])
 	assert.NotNil(t, findScimRuleById(fake.rules, "r2"), "other defaults are untouched")
 	assert.True(t, planIsClean(scimPlan(t, state2, cfg, config)))
+}
+
+func defaultDestConfig(source string) map[string]interface{} {
+	return map[string]interface{}{"idms_id": testIdmsId, "destination": "userName", "source": source, "source_type": "PATH"}
+}
+
+// The server sets `default` itself. Taking over a connector default and then changing the mapping
+// back to the connector's own values gives a rule it flags default; that is still a managed
+// mapping (clean plan), and destroying it deletes the rule like any other.
+func TestScimAttributeMappingRevertedToConnectorValuesIsFlaggedDefaultAndStillManaged(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	state := createdMapping(t, config, defaultDestConfig("employeeIdentifier"))
+	assert.Equal(t, []string{state.Attributes["rule_id"]}, nonDefaultRuleIds(fake), "a changed mapping is not a default")
+
+	cfg2 := defaultDestConfig("email")
+	state2, err := scimApply(t, state, cfg2, config)
+	require.NoError(t, err)
+
+	reverted := findScimRuleById(fake.rules, state2.Attributes["rule_id"])
+	require.NotNil(t, reverted)
+	assert.Equal(t, true, reverted["default"], "the server flags a rule equal to the connector's as default")
+	assert.True(t, planIsClean(scimPlan(t, state2, cfg2, config)))
+
+	writes := len(fake.posts)
+	_, err = resourceScimAttributeMapping().Apply(state2, &terraform.InstanceDiff{Destroy: true}, config)
+	require.NoError(t, err)
+	require.Len(t, fake.posts, writes+1, "the destroy is one delete")
+	assert.Equal(t, []interface{}{state2.Attributes["rule_id"]}, fake.posts[writes]["deleteTranslationRuleObjectIds"])
+	assert.Nil(t, findScimRuleById(fake.rules, state2.Attributes["rule_id"]), "the rule is gone")
+}
+
+// Taking over a default with the connector's own values is a replace that comes back flagged default.
+func TestScimAttributeMappingCreateWithConnectorValuesIsStillManaged(t *testing.T) {
+	fake := newFakeIdms(t)
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	cfg := defaultDestConfig("email")
+	state := createdMapping(t, config, cfg)
+
+	assert.NotEqual(t, testIdmsId+"/r1", state.ID)
+	assert.Equal(t, true, findScimRuleById(fake.rules, state.Attributes["rule_id"])["default"])
+	assert.Nil(t, findScimRuleById(fake.rules, "r1"))
+	assert.True(t, planIsClean(scimPlan(t, state, cfg, config)))
+}
+
+// The new rule's id comes from the write response, so a look-alike rule listed at the same time
+// (another run writing the same mapping) doesn't make the result ambiguous.
+func TestScimAttributeMappingUsesTheIdFromTheWriteResponse(t *testing.T) {
+	fake := newFakeIdms(t)
+	fake.lookalike = true
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	state := createdMapping(t, config, mappingConfig(testGroupAttrSrc))
+	assert.Equal(t, testIdmsId+"/n101", state.ID, "n101 is the rule the response named; n102 is the look-alike")
+
+	// The look-alike is a second rule for the destination, which an edit refuses; clear it
+	// so the edit below shows the same thing for Update.
+	require.NotNil(t, findScimRuleById(fake.rules, "n102"))
+	_, err := scimApply(t, state, mappingConfig("jcGroups.attributes.other"), config)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "has another mapping")
+	var kept []map[string]interface{}
+	for _, rule := range fake.rules {
+		if rule["id"] != "n102" {
+			kept = append(kept, rule)
+		}
+	}
+	fake.rules = kept
+
+	state2, err := scimApply(t, state, mappingConfig("jcGroups.attributes.other"), config)
+	require.NoError(t, err)
+	assert.Equal(t, testIdmsId+"/n103", state2.ID, "n103 is the rule the response named; n104 is the look-alike")
+}
+
+// With no body in the write response there is no id to read, so the new rule is found by
+// matching the list. That is only unambiguous when exactly one rule matches.
+func TestScimAttributeMappingWithoutResponseBodyFindsTheRuleInTheList(t *testing.T) {
+	fake := newFakeIdms(t)
+	fake.noWriteBody = true
+	config, closeServer := fake.start()
+	defer closeServer()
+
+	cfg := mappingConfig(testGroupAttrSrc)
+	state := createdMapping(t, config, cfg)
+	cfg2 := mappingConfig("jcGroups.attributes.other")
+	state2, err := scimApply(t, state, cfg2, config)
+	require.NoError(t, err)
+	assert.NotEqual(t, state.ID, state2.ID)
+	assert.True(t, planIsClean(scimPlan(t, state2, cfg2, config)))
+
+	fake.lookalike = true
+	_, err = scimApply(t, state2, mappingConfig("jcGroups.attributes.third"), config)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 new matching rules")
 }
