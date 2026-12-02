@@ -50,7 +50,7 @@ A mapping is imported by `<idms_id>/<rule_id>`. Rule ids are in the response to 
 ### Read-Only
 
 - `id` (String) The ID of this resource.
-- `rule_id` (String) The rule's own id, as used in the delete call.
+- `rule_id` (String) The rule's own id, as used in the delete call. It changes when the mapping is edited, because JumpCloud gives the replacement rule a new id.
 
 ## Notes
 
@@ -59,5 +59,5 @@ A mapping is imported by `<idms_id>/<rule_id>`. Rule ids are in the response to 
 - Creating mappings is serialized per `idms_id` within one Terraform run, so two mappings for the same application can't race past the duplicate-destination check. Separate runs are not coordinated.
 - A rule list that can't be trusted (no numeric `totalCount`, a malformed entry, or fewer rules than `totalCount`) is an error, never an empty or short list, so a bad response can't make a rule look deleted.
 - How a destination is written matters. Write a namespaced extension attribute with a **dot** before the attribute name: `urn:ietf:params:scim:schemas:extension:2.0:User.defaultRole`. With a colon (`...:2.0:User:defaultRole`) JumpCloud was observed to send the whole string as a schema URN, and a SCIM server (Snowflake's) rejected user creation with `400 Invalid user schemas`. The dot form was observed to work against that server. Check the application's SCIM activity log after creating a mapping.
-- Editing `source`, `source_type` or `applied_on` is one request that deletes the old rule and inserts the replacement; the console's own edit sends exactly that, with `updateTranslationRule` left empty, and gives the replacement a new id. So `rule_id` and the resource id change on an edit. Terraform keeps the old id and values until a re-list shows the old rule gone and exactly one new rule matching what was sent; if that check fails the apply errors and the next plan shows the change again. `destination` still forces a new resource, so a change of destination is not edited in place.
+- Editing `source`, `source_type` or `applied_on` is one request that deletes the old rule and inserts the replacement; the console's edits were captured sending that shape, with `updateTranslationRule` left empty, and each gave the replacement a new id. So `rule_id` and the resource id change on an edit. Terraform keeps the old id and values until a re-list shows the old rule gone and exactly one new rule matching what was sent; if that check fails the apply errors and the next plan shows the change again. `destination` still forces a new resource, so a change of destination is not edited in place.
 - Verified against a live application: create, read-back (an empty plan afterwards), import, replace (a delete then a create) and delete, with `PATH` sources for a group's custom attribute (`jcGroups.attributes.<name>`), mapped to a user's default role and default warehouse in Snowflake. Not exercised live: `CONSTANT` and `EXPR` sources, and an `applied_on` other than the default.
