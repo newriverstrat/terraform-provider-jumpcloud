@@ -97,13 +97,33 @@ jobs:
       - name: Clean dist directory
         run: rm -rf dist/
 
+      # Every release from this repo is a release of the fork, so the build must use
+      # the fork's GoReleaser config whichever revision is checked out. Only the code
+      # comes from the revision. A branch based on upstream's master has upstream's
+      # .goreleaser.yml, without the fork-only settings (`prerelease: auto`), and
+      # would publish a release candidate as a full release and as "Latest".
+      #
+      # The config is read from the commit this run's workflow file came from
+      # (nrs-master on a manual run, the tagged commit on a tag push) and written
+      # outside the work tree, so GoReleaser doesn't see a dirty tree. If that commit
+      # isn't available the step fails rather than falling back to the revision's own.
+      - name: Use the workflow commit's GoReleaser config
+        run: |
+          set -euo pipefail
+
+          git show "${GITHUB_SHA}:.goreleaser.yml" > "${RUNNER_TEMP}/goreleaser.yml"
+
+          if ! diff -q .goreleaser.yml "${RUNNER_TEMP}/goreleaser.yml" >/dev/null 2>&1; then
+            echo "::notice::The revision's .goreleaser.yml differs from the workflow commit's (${GITHUB_SHA:0:7}); building with the workflow commit's."
+          fi
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           # "latest" resolves to the newest GoReleaser v2, which matches the
           # `version: 2` declared in .goreleaser.yml.
           version: latest
-          args: release
+          args: release --config ${{ runner.temp }}/goreleaser.yml
         env:
           GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

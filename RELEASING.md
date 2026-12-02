@@ -120,12 +120,12 @@ committing to a release — run the `release` workflow manually:
 
 | Input | Example | |
 |---|---|---|
-| `revision` | `chore/some-fix`, or a SHA | The revision to build. Defaults to `nrs-master`. A branch should contain `nrs-master`'s `.goreleaser.yml` (see below). |
+| `revision` | `chore/some-fix`, or a SHA | The revision to build. Defaults to `nrs-master`. |
 | `version` | `v100.1.0-rc.1` | The version to publish. Must be in the `v100.x.x` series and must not already exist. |
 
 The workflow creates the tag at that revision for you and publishes from it. A version with a
 prerelease suffix is marked as a prerelease on GitHub (`prerelease: auto` in `.goreleaser.yml`),
-provided the revision being built contains that setting; see the first caveat below.
+whichever revision is built; see the first point below.
 
 Consume a prerelease by pinning it exactly — Terraform will not select a prerelease from a range
 constraint:
@@ -139,21 +139,14 @@ jumpcloud = {
 
 Three things to know:
 
-- **The build uses the revision's own `.goreleaser.yml`.** Only the workflow file comes from
-  `nrs-master`; GoReleaser reads its config from the revision that is checked out. `prerelease: auto`
-  is one of the fork-only lines (see the policy above), so a branch based on `master` or
-  `upstream/master`, like the ones used for upstream PRs, doesn't have it. Building such a branch
-  publishes the version as a **full release** on GitHub, and it takes the "Latest" label from the
-  real latest release. The built files and signatures are unaffected, only those GitHub flags. Either base the branch on `nrs-master` (or merge `nrs-master`
-  into it) before releasing it, or fix the flags afterwards:
-
-  ```bash
-  gh release edit v100.3.0-rc.1 --prerelease --latest=false
-  gh release edit <the previous latest version> --latest
-  ```
-
-  Check with `gh release list` that the prerelease shows as `Pre-release` and the real latest
-  release as `Latest`.
+- **Only the code comes from the revision.** The release workflow and the GoReleaser config
+  (`.goreleaser.yml`) come from `nrs-master`, the commit the run starts on, whichever revision is
+  built. So a branch based on `master` or `upstream/master`, like the ones used for upstream PRs, is
+  still released with the fork's settings (`prerelease: auto` and the rest), and a release candidate
+  is marked as a prerelease and doesn't take the "Latest" label. The run prints a notice when the
+  revision's own `.goreleaser.yml` differs from the one it builds with. The flip side: a change to
+  the workflow or to `.goreleaser.yml` on a branch has no effect on a build of that branch; it takes
+  effect once it is on `nrs-master`.
 - **Versions are immutable once the registry has ingested them.** You cannot re-publish
   `v100.1.0-rc.1` with different code — bump to `-rc.2`. The workflow refuses to reuse an existing
   tag for this reason.
