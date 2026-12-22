@@ -1,0 +1,3 @@
+Request: release the newriverstrat namespace from the deleted HCP Terraform org newriverstrategies. Do NOT remove the provider or any versions.
+Registry Link: https://registry.terraform.io/namespaces/newriverstrat
+Request by: dave@newriverstrat.com
